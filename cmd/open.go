@@ -6,8 +6,6 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-
-	"github.com/bry-guy/orangeade/client"
 )
 
 var openCmd = &cobra.Command{
@@ -25,7 +23,7 @@ func init() {
 }
 
 func runOpen(rawURL string) {
-	c := client.New(socketFile)
+	c := newClient()
 	if err := c.Open(rawURL); err != nil {
 		slog.Error(fmt.Sprintf("unable to open URL: %s", err.Error()))
 		os.Exit(1)

@@ -10,20 +10,56 @@ import (
 	"github.com/bry-guy/orangeade/server"
 )
 
+const DefaultTCPAddr = "tcp://127.0.0.1:2489"
+
+type dialTarget struct {
+	network string
+	address string
+}
+
 type Client struct {
-	socketFile string
+	targets []dialTarget
+}
+
+func parseTarget(raw string) dialTarget {
+	if addr, ok := strings.CutPrefix(raw, "tcp://"); ok {
+		return dialTarget{network: "tcp", address: addr}
+	}
+	return dialTarget{network: "unix", address: raw}
 }
 
 func New(socketFile string) *Client {
 	return &Client{
-		socketFile: socketFile,
+		targets: []dialTarget{parseTarget(socketFile)},
 	}
 }
 
+func NewWithFallback(primary, fallback string) *Client {
+	targets := []dialTarget{parseTarget(primary)}
+	if fallback != "" && fallback != primary {
+		targets = append(targets, parseTarget(fallback))
+	}
+	return &Client{
+		targets: targets,
+	}
+}
+
+func (c *Client) dial() (net.Conn, error) {
+	var errs []string
+	for _, t := range c.targets {
+		conn, err := net.DialTimeout(t.network, t.address, 5*time.Second)
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s %q (%v)", t.network, t.address, err))
+	}
+	return nil, fmt.Errorf("unable to connect to %s", strings.Join(errs, " or "))
+}
+
 func (c *Client) send(cmd server.Command, data string) (*server.ServerResponse, error) {
-	conn, err := net.DialTimeout("unix", c.socketFile, 5*time.Second)
+	conn, err := c.dial()
 	if err != nil {
-		return nil, fmt.Errorf("unable to connect to socket %q: %w", c.socketFile, err)
+		return nil, err
 	}
 	defer func() {
 		_ = conn.Close()

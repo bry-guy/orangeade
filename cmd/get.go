@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
-
-	"github.com/bry-guy/orangeade/client"
 )
 
 var getCmd = &cobra.Command{
@@ -31,7 +29,7 @@ func init() {
 }
 
 func runGet(dest string) {
-	c := client.New(socketFile)
+	c := newClient()
 	name, data, err := c.PasteFile()
 	if err != nil {
 		slog.Error(fmt.Sprintf("unable to fetch clipboard file: %s", err.Error()))

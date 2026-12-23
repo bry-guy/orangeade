@@ -21,13 +21,16 @@ Run the server on your Mac (e.g. via LaunchAgent):
 orangeade server
 ```
 
-Forward `/tmp/orangeade.sock` in `~/.ssh/config` (with `StreamLocalBindUnlink yes` in the remote `sshd_config`):
+Forward remote loopback TCP port `2489` to your Mac's `0600` Unix socket in `~/.ssh/config` (recommended when multiple SSH / Herdr sessions connect concurrently, since additional connections never clobber the active listener and the kernel frees the port immediately on disconnect):
 
 ```sshconfig
 Host tau
-  RemoteForward /tmp/orangeade.sock /tmp/orangeade.sock
+  RemoteForward 127.0.0.1:2489 /tmp/orangeade.sock
   ExitOnForwardFailure no
+  LogLevel ERROR
 ```
+
+Direct Unix socket forwarding (`RemoteForward /tmp/orangeade.sock /tmp/orangeade.sock`) also works — by default the client tries `/tmp/orangeade.sock` first and automatically falls back to `tcp://127.0.0.1:2489`.
 
 On the remote Linux host, symlink `orangeade` into `~/.local/bin`:
 

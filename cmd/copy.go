@@ -8,8 +8,6 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-
-	"github.com/bry-guy/orangeade/client"
 )
 
 var copyCmd = &cobra.Command{
@@ -50,7 +48,7 @@ func runCopy(argText string) {
 		os.Exit(1)
 	}
 
-	c := client.New(socketFile)
+	c := newClient()
 	if err := c.Copy(text); err != nil {
 		slog.Error(fmt.Sprintf("unable to copy text to server clipboard: %s", err.Error()))
 		os.Exit(1)

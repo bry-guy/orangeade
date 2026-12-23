@@ -11,11 +11,14 @@ import (
 
 	"github.com/lmittmann/tint"
 	"github.com/spf13/cobra"
+
+	"github.com/bry-guy/orangeade/client"
 )
 
 var (
-	socketFile string
-	verbose    bool
+	socketFile     string
+	socketExplicit bool
+	verbose        bool
 )
 
 var rootCmd = &cobra.Command{
@@ -195,13 +198,28 @@ func SetVersionInfo(version, commit, commitDate, goVersion string) {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVar(&socketFile, "socket", "", "socket file (default is $ORANGEADE_SOCKET or /tmp/orangeade.sock)")
+	rootCmd.PersistentFlags().StringVar(&socketFile, "socket", "", "socket path or tcp://host:port (default is $ORANGEADE_SOCKET, /tmp/orangeade.sock, or tcp://127.0.0.1:2489)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
 	cobra.OnInitialize(initConfig)
 }
 
 func initConfig() {
-	if socketFile == "" {
-		socketFile = DefaultSocketPath()
+	if socketFile != "" {
+		socketExplicit = true
+		return
 	}
+	if env := strings.TrimSpace(os.Getenv("ORANGEADE_SOCKET")); env != "" {
+		socketFile = env
+		socketExplicit = true
+		return
+	}
+	socketFile = DefaultSocketPath()
+	socketExplicit = false
+}
+
+func newClient() *client.Client {
+	if socketExplicit {
+		return client.New(socketFile)
+	}
+	return client.NewWithFallback(socketFile, client.DefaultTCPAddr)
 }

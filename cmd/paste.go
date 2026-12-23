@@ -7,8 +7,6 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-
-	"github.com/bry-guy/orangeade/client"
 )
 
 var (
@@ -40,7 +38,7 @@ func init() {
 }
 
 func runPaste() {
-	c := client.New(socketFile)
+	c := newClient()
 	text, err := c.Paste()
 	if err != nil {
 		slog.Error(err.Error())
@@ -51,7 +49,7 @@ func runPaste() {
 }
 
 func runPasteTypes() {
-	c := client.New(socketFile)
+	c := newClient()
 	types, err := c.PasteTypes()
 	if err != nil {
 		slog.Error(err.Error())
@@ -63,7 +61,7 @@ func runPasteTypes() {
 }
 
 func runPasteMIME(mimeType string) {
-	c := client.New(socketFile)
+	c := newClient()
 	data, err := c.PasteMIME(mimeType)
 	if err != nil {
 		slog.Error(err.Error())
