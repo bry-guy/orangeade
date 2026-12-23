@@ -1,7 +1,9 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,8 +18,12 @@ import (
 )
 
 type memoryClipboard struct {
-	mu   sync.Mutex
-	text string
+	mu       sync.Mutex
+	text     string
+	types    []string
+	mimeData map[string][]byte
+	fileName string
+	fileData []byte
 }
 
 func (m *memoryClipboard) ReadAll() (string, error) {
@@ -31,6 +37,36 @@ func (m *memoryClipboard) WriteAll(text string) error {
 	defer m.mu.Unlock()
 	m.text = text
 	return nil
+}
+
+func (m *memoryClipboard) ReadTypes() ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.types))
+	copy(out, m.types)
+	return out, nil
+}
+
+func (m *memoryClipboard) ReadMIME(mimeType string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if data, ok := m.mimeData[mimeType]; ok {
+		out := make([]byte, len(data))
+		copy(out, data)
+		return out, nil
+	}
+	return nil, errors.New("no matching MIME data")
+}
+
+func (m *memoryClipboard) ReadFile() (string, []byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fileName == "" {
+		return "", nil, errors.New("no file")
+	}
+	out := make([]byte, len(m.fileData))
+	copy(out, m.fileData)
+	return m.fileName, out, nil
 }
 
 type mockOpener struct {
@@ -51,6 +87,20 @@ func (m *mockOpener) URLs() []string {
 	out := make([]string, len(m.opened))
 	copy(out, m.opened)
 	return out
+}
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	base := ""
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "oa-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func startTestServer(t *testing.T, sock string, cb server.Clipboard, op server.Opener) context.CancelFunc {
@@ -127,33 +177,39 @@ func TestValidateOpenURL(t *testing.T) {
 	}
 }
 
-func shortTempDir(t *testing.T) string {
-	t.Helper()
-	base := ""
-	if runtime.GOOS != "windows" {
-		base = "/tmp"
+func TestSanitizeFilename(t *testing.T) {
+	got, err := server.SanitizeFilename("/tmp/dir/Screenshot 2026.png")
+	if err != nil || got != "Screenshot 2026.png" {
+		t.Fatalf("got (%q, %v), want (%q, nil)", got, err, "Screenshot 2026.png")
 	}
-	dir, err := os.MkdirTemp(base, "oa-*")
-	if err != nil {
-		t.Fatalf("mkdirtemp: %v", err)
+	for _, bad := range []string{"", ".", "..", "/", "a\x00b"} {
+		if _, err := server.SanitizeFilename(bad); err == nil {
+			t.Fatalf("expected error for bad filename %q", bad)
+		}
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
 }
 
-func TestCopyPasteAndOpenRoundTrip(t *testing.T) {
+func TestCopyPasteImageFileAndOpenRoundTrip(t *testing.T) {
 	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "orangeade.sock")
-	cb := &memoryClipboard{}
+	fakePNG := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01, 0x02}, bytes.Repeat([]byte{0xff, 0x00, 0x7f}, 40000)...)
+	cb := &memoryClipboard{
+		types:    []string{"image/png", "text/plain;charset=utf-8"},
+		mimeData: map[string][]byte{"image/png": fakePNG},
+		fileName: "/Users/brain/Desktop/shot.png",
+		fileData: fakePNG,
+	}
 	op := &mockOpener{}
 	startTestServer(t, sock, cb, op)
 
-	info, err := os.Stat(sock)
-	if err != nil {
-		t.Fatalf("stat socket: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected socket perm 0600, got %04o", perm)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(sock)
+		if err != nil {
+			t.Fatalf("stat socket: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected socket perm 0600, got %04o", perm)
+		}
 	}
 
 	c := client.New(sock)
@@ -168,6 +224,30 @@ func TestCopyPasteAndOpenRoundTrip(t *testing.T) {
 	}
 	if got != large {
 		t.Fatalf("Paste mismatch: got %d bytes, want %d bytes", len(got), len(large))
+	}
+
+	types, err := c.PasteTypes()
+	if err != nil {
+		t.Fatalf("PasteTypes failed: %v", err)
+	}
+	if len(types) != 2 || types[0] != "image/png" {
+		t.Fatalf("unexpected PasteTypes: %v", types)
+	}
+
+	gotPNG, err := c.PasteMIME("image/png")
+	if err != nil {
+		t.Fatalf("PasteMIME failed: %v", err)
+	}
+	if !bytes.Equal(gotPNG, fakePNG) {
+		t.Fatalf("PasteMIME bytes mismatch: got %d bytes, want %d", len(gotPNG), len(fakePNG))
+	}
+
+	gotName, gotFile, err := c.PasteFile()
+	if err != nil {
+		t.Fatalf("PasteFile failed: %v", err)
+	}
+	if gotName != "shot.png" || !bytes.Equal(gotFile, fakePNG) {
+		t.Fatalf("PasteFile mismatch: name=%q len=%d", gotName, len(gotFile))
 	}
 
 	oauthURL := "https://github.com/login/device?user_code=ABCD-1234"

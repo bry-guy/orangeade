@@ -20,8 +20,8 @@ var (
 
 var rootCmd = &cobra.Command{
 	Use:   "orangeade",
-	Short: "Remote clipboard and browser URL opener over SSH Unix sockets.",
-	Long:  `Share clipboard (copy/paste) and open http(s) URLs from remote SSH hosts over a forwarded Unix socket.`,
+	Short: "Remote clipboard (text, images, files) and browser URL opener over SSH Unix sockets.",
+	Long:  `Share clipboard text/images/files and open http(s) URLs from remote SSH hosts over a forwarded Unix socket.`,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		configureLogging(verbose || cmd.Name() == "server")
 	},
@@ -56,9 +56,10 @@ func DefaultSocketPath() string {
 }
 
 type aliasDispatch struct {
-	action string
-	args   []string
-	socket string
+	action   string
+	args     []string
+	socket   string
+	mimeType string
 }
 
 func parseAliasInvocation(argv0 string, args []string) (aliasDispatch, bool) {
@@ -70,20 +71,49 @@ func parseAliasInvocation(argv0 string, args []string) (aliasDispatch, bool) {
 	case "pbcopy", "wl-copy":
 		sock, rest := extractSocketFlag(args)
 		return aliasDispatch{action: "copy", args: rest, socket: sock}, true
-	case "pbpaste", "wl-paste":
+	case "pbpaste":
 		sock, rest := extractSocketFlag(args)
 		return aliasDispatch{action: "paste", args: rest, socket: sock}, true
+	case "wl-paste":
+		sock, rest := extractSocketFlag(args)
+		listTypes := false
+		mimeType := ""
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			switch {
+			case a == "-l" || a == "--list-types":
+				listTypes = true
+			case (a == "-t" || a == "--type") && i+1 < len(rest):
+				mimeType = rest[i+1]
+				i++
+			case strings.HasPrefix(a, "--type="):
+				mimeType = strings.TrimPrefix(a, "--type=")
+			}
+		}
+		if listTypes {
+			return aliasDispatch{action: "paste-types", socket: sock}, true
+		}
+		if mimeType != "" && !isTextTarget(mimeType) {
+			return aliasDispatch{action: "paste-mime", mimeType: mimeType, socket: sock}, true
+		}
+		return aliasDispatch{action: "paste", socket: sock}, true
 	case "xclip":
 		sock, rest := extractSocketFlag(args)
 		pasteMode := false
+		target := ""
 		var positional []string
 		for i := 0; i < len(rest); i++ {
 			a := rest[i]
 			switch a {
 			case "-o", "-out":
 				pasteMode = true
+			case "-t", "-target":
+				if i+1 < len(rest) {
+					target = rest[i+1]
+					i++
+				}
 			case "-i", "-in", "-rmlastnl", "-quiet", "-silent", "-verbose", "-f", "-filter", "-r":
-			case "-selection", "-sel", "-l", "-loops", "-d", "-display", "-t", "-target":
+			case "-selection", "-sel", "-l", "-loops", "-d", "-display":
 				if i+1 < len(rest) {
 					i++
 				}
@@ -94,12 +124,23 @@ func parseAliasInvocation(argv0 string, args []string) (aliasDispatch, bool) {
 			}
 		}
 		if pasteMode {
-			return aliasDispatch{action: "paste", args: nil, socket: sock}, true
+			if strings.EqualFold(target, "TARGETS") {
+				return aliasDispatch{action: "paste-types", socket: sock}, true
+			}
+			if target != "" && !isTextTarget(target) {
+				return aliasDispatch{action: "paste-mime", mimeType: target, socket: sock}, true
+			}
+			return aliasDispatch{action: "paste", socket: sock}, true
 		}
 		return aliasDispatch{action: "copy", args: positional, socket: sock}, true
 	default:
 		return aliasDispatch{}, false
 	}
+}
+
+func isTextTarget(target string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(target, ";")[0]))
+	return base == "text" || base == "text/plain" || base == "utf8_string" || base == "string"
 }
 
 func extractSocketFlag(args []string) (string, []string) {
@@ -130,6 +171,10 @@ func Execute() {
 			runCopy(strings.Join(dispatch.args, " "))
 		case "paste":
 			runPaste()
+		case "paste-types":
+			runPasteTypes()
+		case "paste-mime":
+			runPasteMIME(dispatch.mimeType)
 		case "open":
 			if len(dispatch.args) == 0 {
 				slog.Error("no URL provided")

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/bry-guy/orangeade/server"
@@ -28,7 +29,7 @@ func (c *Client) send(cmd server.Command, data string) (*server.ServerResponse, 
 		_ = conn.Close()
 	}()
 
-	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return nil, fmt.Errorf("failed to set deadline on connection: %w", err)
 	}
 
@@ -63,6 +64,47 @@ func (c *Client) Paste() (string, error) {
 		return "", err
 	}
 	return resp.Data, nil
+}
+
+func (c *Client) PasteTypes() ([]string, error) {
+	resp, err := c.send(server.CommandPasteTypes, "")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(resp.Data) == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, line := range strings.Split(resp.Data, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) PasteMIME(mimeType string) ([]byte, error) {
+	resp, err := c.send(server.CommandPasteMIME, mimeType)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(resp.Data), nil
+}
+
+func (c *Client) PasteFile() (string, []byte, error) {
+	resp, err := c.send(server.CommandPasteFile, "")
+	if err != nil {
+		return "", nil, err
+	}
+	idx := strings.IndexByte(resp.Data, 0)
+	if idx <= 0 {
+		return "", nil, fmt.Errorf("malformed file payload from server")
+	}
+	name, err := server.SanitizeFilename(resp.Data[:idx])
+	if err != nil {
+		return "", nil, err
+	}
+	return name, []byte(resp.Data[idx+1:]), nil
 }
 
 func (c *Client) Copy(text string) error {

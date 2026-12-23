@@ -17,8 +17,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/atotto/clipboard"
 )
 
 type Command byte
@@ -28,6 +26,9 @@ const (
 	CommandCopy Command = iota
 	CommandPaste
 	CommandOpen
+	CommandPasteTypes
+	CommandPasteMIME
+	CommandPasteFile
 )
 
 const (
@@ -40,10 +41,11 @@ const (
 	ResponseStatusErrBadRequest
 	ResponseStatusErrOpenErr
 	ResponseStatusErrForbiddenURL
+	ResponseStatusErrNoData
 )
 
 const (
-	DefaultMaxPayloadBytes = 16 * 1024 * 1024
+	DefaultMaxPayloadBytes = 32 * 1024 * 1024
 	MaxOpenURLLength       = 8192
 )
 
@@ -57,25 +59,19 @@ var ResponseStatusMessages = map[ResponseStatus]string{
 	ResponseStatusErrBadRequest:        "Bad request",
 	ResponseStatusErrOpenErr:           "Failed to open URL",
 	ResponseStatusErrForbiddenURL:      "Forbidden URL",
+	ResponseStatusErrNoData:            "No clipboard data",
 }
 
 type Clipboard interface {
 	ReadAll() (string, error)
 	WriteAll(text string) error
+	ReadTypes() ([]string, error)
+	ReadMIME(mimeType string) ([]byte, error)
+	ReadFile() (name string, data []byte, err error)
 }
 
 type Opener interface {
 	Open(rawURL string) error
-}
-
-type SystemClipboard struct{}
-
-func (SystemClipboard) ReadAll() (string, error) {
-	return clipboard.ReadAll()
-}
-
-func (SystemClipboard) WriteAll(text string) error {
-	return clipboard.WriteAll(text)
 }
 
 type SystemOpener struct{}
@@ -126,6 +122,14 @@ func ValidateOpenURL(raw string) (string, error) {
 	return raw, nil
 }
 
+func SanitizeFilename(name string) (string, error) {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "/\\\x00") {
+		return "", fmt.Errorf("invalid filename %q", name)
+	}
+	return base, nil
+}
+
 type ClientRequest struct {
 	Command Command
 	Data    string
@@ -155,12 +159,14 @@ func (c *ClientRequest) ReadWithLimit(conn net.Conn, maxPayload uint64) (Respons
 	c.Command = Command(buf[0])
 	size := binary.BigEndian.Uint64(buf[1:9])
 
-	if c.Command != CommandCopy && c.Command != CommandPaste && c.Command != CommandOpen {
+	switch c.Command {
+	case CommandCopy, CommandPaste, CommandOpen, CommandPasteTypes, CommandPasteMIME, CommandPasteFile:
+	default:
 		return ResponseStatusErrInvalidCommand, fmt.Errorf("invalid command: %d", c.Command)
 	}
 
-	if c.Command == CommandPaste && size > 0 {
-		return ResponseStatusErrBadRequest, fmt.Errorf("client sent %d bytes for paste command, expected 0", size)
+	if (c.Command == CommandPaste || c.Command == CommandPasteTypes || c.Command == CommandPasteFile) && size > 0 {
+		return ResponseStatusErrBadRequest, fmt.Errorf("client sent %d bytes for command %d, expected 0", size, c.Command)
 	}
 
 	if maxPayload > 0 && size > maxPayload {
@@ -332,7 +338,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			continue
 		}
 
-		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			slog.Error(fmt.Sprintf("Failed to set deadline on connection: %s", err))
 			_ = conn.Close()
 			continue
@@ -402,5 +408,51 @@ func (s *Server) handleRequest(conn net.Conn) {
 		}
 		writeResponse(conn, ResponseStatusOK, "")
 		slog.Info(fmt.Sprintf("Opened URL: %s", validated))
+
+	case CommandPasteTypes:
+		types, err := s.clipboard.ReadTypes()
+		if err != nil {
+			errMsg := fmt.Sprintf("Failed to list clipboard types: %s", err)
+			slog.Error(errMsg)
+			writeResponse(conn, ResponseStatusErrClipboardReadErr, errMsg)
+			return
+		}
+		writeResponse(conn, ResponseStatusOK, strings.Join(types, "\n"))
+
+	case CommandPasteMIME:
+		data, err := s.clipboard.ReadMIME(request.Data)
+		if err != nil {
+			slog.Debug(fmt.Sprintf("Clipboard MIME %q unavailable: %s", request.Data, err))
+			writeResponse(conn, ResponseStatusErrNoData, err.Error())
+			return
+		}
+		if uint64(len(data)) > s.maxPayloadBytes {
+			writeResponse(conn, ResponseStatusErrBadRequest, "clipboard payload exceeds limit")
+			return
+		}
+		writeResponse(conn, ResponseStatusOK, string(data))
+		slog.Info(fmt.Sprintf("Pasted %d bytes (%s) from clipboard", len(data), request.Data))
+
+	case CommandPasteFile:
+		name, data, err := s.clipboard.ReadFile()
+		if err != nil {
+			writeResponse(conn, ResponseStatusErrNoData, err.Error())
+			return
+		}
+		safeName, err := SanitizeFilename(name)
+		if err != nil {
+			writeResponse(conn, ResponseStatusErrBadRequest, err.Error())
+			return
+		}
+		payload := make([]byte, len(safeName)+1+len(data))
+		copy(payload, safeName)
+		payload[len(safeName)] = 0
+		copy(payload[len(safeName)+1:], data)
+		if uint64(len(payload)) > s.maxPayloadBytes {
+			writeResponse(conn, ResponseStatusErrBadRequest, "file exceeds payload limit")
+			return
+		}
+		writeResponse(conn, ResponseStatusOK, string(payload))
+		slog.Info(fmt.Sprintf("Sent clipboard file %q (%d bytes)", safeName, len(data)))
 	}
 }

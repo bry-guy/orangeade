@@ -1,25 +1,27 @@
 # Orangeade
 
-Remote clipboard (`copy` / `paste`) and browser URL opening (`open` / `xdg-open`) over a forwarded SSH Unix socket.
+Remote clipboard (text, images/screenshots, and files) and browser URL opening (`open` / `xdg-open`) over a forwarded SSH Unix socket.
 
 Forked from [`drewsilcock/limeade`](https://github.com/drewsilcock/limeade) (originally inspired by [`lemonade-command/lemonade`](https://github.com/lemonade-command/lemonade)).
 
-## Improvements over `limeade`
+## Features
 
-- Adds `orangeade open <url>` with a strict server-side allowlist (`http://` and `https://` only, non-empty host, no embedded credentials, no control characters) so remote tools (`xdg-open`, `gh auth login`, `pi auth login`, Neovim `gx`) open links in your local browser safely.
-- Fixes `copy` via stdin over SSH and large-payload reads (`io.ReadFull` + 16 MiB cap).
-- Uses a predictable default Unix socket (`/tmp/orangeade.sock` on both macOS and Linux, overridable via `ORANGEADE_SOCKET` or `--socket`), sets `0600` permissions, and safely cleans stale sockets on restart without stomping an active server.
-- Supports symlink aliases: `xdg-open`, `pbcopy`, `pbpaste`, `wl-copy`, `wl-paste`, `xclip`, and `lemonade`.
+- **Remote browser URL opening (`orangeade open <url>`, symlinked as `xdg-open`):** strict server-side allowlist (`http://` and `https://` only, non-empty host, no embedded credentials, no control characters).
+- **Remote clipboard text (`copy` / `paste`):** fixes stdin copy over SSH and large payloads (`io.ReadFull`, 32 MiB cap).
+- **Remote clipboard images & screenshots (`paste --list-types` / `paste --type image/png`, plus `xclip -t TARGETS -o` / `xclip -t image/png -o` and `wl-paste` aliases):** lets tools like `pi` paste macOS screenshots (`Cmd+Ctrl+Shift+4`) or copied image files directly over SSH with `Ctrl+V`.
+- **Remote file pull (`orangeade get [dest]`):** `Cmd+C` any file in Finder (or copy a screenshot) on macOS, then run `orangeade get` on the remote host to save it locally (filename sanitized, 32 MiB cap).
+- **Predictable socket:** defaults to `/tmp/orangeade.sock` on both macOS and Linux (overridable via `ORANGEADE_SOCKET` or `--socket`), mode `0600`, with safe stale-socket cleanup.
+- **Drop-in aliases:** `xdg-open`, `pbcopy`, `pbpaste`, `xclip`, `wl-copy`, `wl-paste`, and `lemonade`.
 
 ## Usage
 
-Run the server on your local machine (e.g. via a macOS LaunchAgent):
+Run the server on your Mac (e.g. via LaunchAgent):
 
 ```sh
 orangeade server
 ```
 
-Forward `/tmp/orangeade.sock` in `~/.ssh/config` (and set `StreamLocalBindUnlink yes` in the remote `sshd_config`):
+Forward `/tmp/orangeade.sock` in `~/.ssh/config` (with `StreamLocalBindUnlink yes` in the remote `sshd_config`):
 
 ```sshconfig
 Host tau
@@ -30,7 +32,7 @@ Host tau
 On the remote Linux host, symlink `orangeade` into `~/.local/bin`:
 
 ```sh
-for name in xdg-open pbcopy pbpaste xclip lemonade; do
+for name in xdg-open pbcopy pbpaste xclip wl-copy wl-paste lemonade; do
   ln -sf ~/.local/bin/orangeade ~/.local/bin/$name
 done
 ```
@@ -41,4 +43,5 @@ Then from any SSH or Herdr shell on the remote host:
 echo "hello" | pbcopy
 pbpaste
 xdg-open https://example.com
+orangeade get              # saves Cmd+C Finder file or clipboard screenshot into current dir
 ```

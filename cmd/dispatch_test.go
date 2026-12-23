@@ -42,10 +42,45 @@ func TestParseAliasInvocation(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name:   "xclip paste",
+			name:   "xclip paste text",
 			argv0:  "xclip",
 			args:   []string{"-o", "-selection", "clipboard"},
-			want:   aliasDispatch{action: "paste", args: nil},
+			want:   aliasDispatch{action: "paste"},
+			wantOK: true,
+		},
+		{
+			name:   "xclip paste TARGETS",
+			argv0:  "xclip",
+			args:   []string{"-selection", "clipboard", "-t", "TARGETS", "-o"},
+			want:   aliasDispatch{action: "paste-types"},
+			wantOK: true,
+		},
+		{
+			name:   "xclip paste image/png",
+			argv0:  "xclip",
+			args:   []string{"-selection", "clipboard", "-t", "image/png", "-o"},
+			want:   aliasDispatch{action: "paste-mime", mimeType: "image/png"},
+			wantOK: true,
+		},
+		{
+			name:   "wl-paste list types",
+			argv0:  "wl-paste",
+			args:   []string{"--list-types"},
+			want:   aliasDispatch{action: "paste-types"},
+			wantOK: true,
+		},
+		{
+			name:   "wl-paste image/png",
+			argv0:  "wl-paste",
+			args:   []string{"--type", "image/png", "--no-newline"},
+			want:   aliasDispatch{action: "paste-mime", mimeType: "image/png"},
+			wantOK: true,
+		},
+		{
+			name:   "wl-paste text",
+			argv0:  "wl-paste",
+			args:   []string{"--no-newline", "--type", "text"},
+			want:   aliasDispatch{action: "paste"},
 			wantOK: true,
 		},
 		{
@@ -80,7 +115,7 @@ func TestParseAliasInvocation(t *testing.T) {
 			if !ok {
 				return
 			}
-			if got.action != tc.want.action || got.socket != tc.want.socket || !reflect.DeepEqual(got.args, tc.want.args) {
+			if got.action != tc.want.action || got.socket != tc.want.socket || got.mimeType != tc.want.mimeType || !reflect.DeepEqual(got.args, tc.want.args) {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})
