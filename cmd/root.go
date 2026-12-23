@@ -5,54 +5,142 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"strings"
+	"time"
 
+	"github.com/lmittmann/tint"
 	"github.com/spf13/cobra"
 )
 
-var socketFile string
+var (
+	socketFile string
+	verbose    bool
+)
 
-var pbcopyRegex = regexp.MustCompile("/?pbcopy$")
-var pbpasteRegex = regexp.MustCompile("/?pbpaste$")
-
-// rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
-	Use:   "limeade",
-	Short: "Copy and paste between client and server machines.",
-	Long: `Use Unix sockets to share a clipboard with a remote
-machine, such as over SSH.`,
-	// Uncomment the following line if your bare application
-	// has an action associated with it:
+	Use:   "orangeade",
+	Short: "Remote clipboard and browser URL opener over SSH Unix sockets.",
+	Long:  `Share clipboard (copy/paste) and open http(s) URLs from remote SSH hosts over a forwarded Unix socket.`,
+	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		configureLogging(verbose || cmd.Name() == "server")
+	},
 	Run: func(cmd *cobra.Command, args []string) {
-		cmdName := os.Args[0]
-		slog.Error(cmdName)
-
-		if pbcopyRegex.MatchString(cmdName) {
-			// macOS copy command
-			argText := ""
-			if len(args) > 0 {
-				argText = args[0]
-			}
-			runCopy(argText)
-			return
-		}
-
-		if pbpasteRegex.MatchString(cmdName) {
-			// macOS paste command
-			runPaste()
-			return
-		}
-
 		_ = cmd.Help()
 	},
 }
 
-// Execute adds all child commands to the root command and sets flags appropriately.
-// This is called by main.main(). It only needs to happen once to the rootCmd.
+func configureLogging(infoOrDebug bool) {
+	level := slog.LevelWarn
+	if verbose {
+		level = slog.LevelDebug
+	} else if infoOrDebug {
+		level = slog.LevelInfo
+	}
+	slog.SetDefault(slog.New(
+		tint.NewHandler(os.Stderr, &tint.Options{
+			Level:      level,
+			TimeFormat: time.Kitchen,
+		}),
+	))
+}
+
+func DefaultSocketPath() string {
+	if env := strings.TrimSpace(os.Getenv("ORANGEADE_SOCKET")); env != "" {
+		return env
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(os.TempDir(), "orangeade.sock")
+	}
+	return "/tmp/orangeade.sock"
+}
+
+type aliasDispatch struct {
+	action string
+	args   []string
+	socket string
+}
+
+func parseAliasInvocation(argv0 string, args []string) (aliasDispatch, bool) {
+	base := strings.TrimSuffix(filepath.Base(argv0), ".exe")
+	switch base {
+	case "xdg-open":
+		sock, rest := extractSocketFlag(args)
+		return aliasDispatch{action: "open", args: rest, socket: sock}, true
+	case "pbcopy", "wl-copy":
+		sock, rest := extractSocketFlag(args)
+		return aliasDispatch{action: "copy", args: rest, socket: sock}, true
+	case "pbpaste", "wl-paste":
+		sock, rest := extractSocketFlag(args)
+		return aliasDispatch{action: "paste", args: rest, socket: sock}, true
+	case "xclip":
+		sock, rest := extractSocketFlag(args)
+		pasteMode := false
+		var positional []string
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			switch a {
+			case "-o", "-out":
+				pasteMode = true
+			case "-i", "-in", "-rmlastnl", "-quiet", "-silent", "-verbose", "-f", "-filter", "-r":
+			case "-selection", "-sel", "-l", "-loops", "-d", "-display", "-t", "-target":
+				if i+1 < len(rest) {
+					i++
+				}
+			default:
+				if !strings.HasPrefix(a, "-") {
+					positional = append(positional, a)
+				}
+			}
+		}
+		if pasteMode {
+			return aliasDispatch{action: "paste", args: nil, socket: sock}, true
+		}
+		return aliasDispatch{action: "copy", args: positional, socket: sock}, true
+	default:
+		return aliasDispatch{}, false
+	}
+}
+
+func extractSocketFlag(args []string) (string, []string) {
+	sock := ""
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--socket" && i+1 < len(args) {
+			sock = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--socket=") {
+			sock = strings.TrimPrefix(a, "--socket=")
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return sock, rest
+}
+
 func Execute() {
-	err := rootCmd.Execute()
-	if err != nil {
+	if dispatch, ok := parseAliasInvocation(os.Args[0], os.Args[1:]); ok {
+		socketFile = dispatch.socket
+		initConfig()
+		switch dispatch.action {
+		case "copy":
+			runCopy(strings.Join(dispatch.args, " "))
+		case "paste":
+			runPaste()
+		case "open":
+			if len(dispatch.args) == 0 {
+				slog.Error("no URL provided")
+				os.Exit(1)
+			}
+			runOpen(dispatch.args[0])
+		}
+		return
+	}
+
+	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
@@ -62,27 +150,13 @@ func SetVersionInfo(version, commit, commitDate, goVersion string) {
 }
 
 func init() {
-	// Here you will define your flags and configuration settings.
-	// Cobra supports persistent flags, which, if defined here,
-	// will be global for your application.
-
-	rootCmd.PersistentFlags().StringVar(&socketFile, "socket", "", "socket file (default is /tmp/limeade.sock on Unix and $TMP/limeade.sock on Windows)")
-
-	// Cobra also supports local flags, which will only run
-	// when this action is called directly.
-	//rootCmd.Flags().BoolP("toggle", "t", false, "Help message for toggle")
-
+	rootCmd.PersistentFlags().StringVar(&socketFile, "socket", "", "socket file (default is $ORANGEADE_SOCKET or /tmp/orangeade.sock)")
+	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
 	cobra.OnInitialize(initConfig)
 }
 
 func initConfig() {
 	if socketFile == "" {
-		// On Windows, use %TMPDIR% instead of /tmp which doesn't exist.
-		baseDir := "/tmp"
-		if runtime.GOOS == "windows" {
-			baseDir = os.TempDir()
-		}
-
-		socketFile = filepath.Join(baseDir, "limeade.sock")
+		socketFile = DefaultSocketPath()
 	}
 }

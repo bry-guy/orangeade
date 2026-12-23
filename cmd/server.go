@@ -7,14 +7,13 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/drewsilcock/limeade/server"
+	"github.com/bry-guy/orangeade/server"
 )
 
-// serverCmd represents the server command
 var serverCmd = &cobra.Command{
 	Use:   "server",
-	Short: "Run the limeade server",
-	Long:  `Run the limeade server.`,
+	Short: "Run the orangeade server.",
+	Long:  `Listen on a Unix socket and handle remote clipboard and http(s) open requests.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		runServer()
 	},
@@ -22,21 +21,11 @@ var serverCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(serverCmd)
-
-	// Here you will define your flags and configuration settings.
-
-	// Cobra supports Persistent Flags which will work for this command
-	// and all subcommands, e.g.:
-	// serverCmd.PersistentFlags().String("foo", "", "A help for foo")
-
-	// Cobra supports local flags which will only run when this command
-	// is called directly, e.g.:
-	// serverCmd.Flags().BoolP("toggle", "t", false, "Help message for toggle")
 }
 
 func runServer() {
 	if err := server.Serve(socketFile); err != nil {
-		slog.Error(fmt.Sprintf("server failed unexpectedly: %s", err.Error()))
+		slog.Error(fmt.Sprintf("server failed: %s", err.Error()))
 		os.Exit(1)
 	}
 }

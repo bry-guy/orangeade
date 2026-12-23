@@ -1,0 +1,14 @@
+[tools]
+go = "1.26.0"
+
+[tasks.test]
+description = "Run vet and unit/integration tests with race detector"
+run = "go vet ./... && go test -v -race ./..."
+
+[tasks.build]
+description = "Build orangeade binary"
+run = "go build -o bin/orangeade ."
+
+[tasks.install]
+description = "Build and install orangeade into ~/.local/bin"
+run = "mkdir -p \"$HOME/.local/bin\" && go build -o \"$HOME/.local/bin/orangeade\" ."

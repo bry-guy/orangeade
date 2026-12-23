@@ -10,19 +10,19 @@ import (
 
 	"github.com/lmittmann/tint"
 
-	"github.com/drewsilcock/limeade/cmd"
+	"github.com/bry-guy/orangeade/cmd"
 )
 
 func main() {
 	slog.SetDefault(slog.New(
 		tint.NewHandler(os.Stderr, &tint.Options{
-			Level:      slog.LevelInfo,
+			Level:      slog.LevelWarn,
 			TimeFormat: time.Kitchen,
 		}),
 	))
 
 	if err := setVersionInfo(); err != nil {
-		slog.Error(fmt.Sprintf("failed to set version info: %s", err.Error()))
+		slog.Debug(fmt.Sprintf("failed to set version info: %s", err.Error()))
 	}
 
 	cmd.Execute()

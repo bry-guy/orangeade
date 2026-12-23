@@ -1,13 +1,20 @@
 package server
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,28 +27,24 @@ type ResponseStatus byte
 const (
 	CommandCopy Command = iota
 	CommandPaste
+	CommandOpen
 )
 
 const (
 	ResponseStatusOK ResponseStatus = iota
-
-	// ResponseStatusErrInternalErr means a generic internal error occurred on the server.
 	ResponseStatusErrInternalErr
-
-	// ResponseStatusErrSizeMismatch means client did not send as much data as expected.
 	ResponseStatusErrSizeMismatch
-
-	// ResponseStatusErrClipboardWriteErr means server was unable to write to clipboard for some internal reason.
 	ResponseStatusErrClipboardWriteErr
-
-	// ResponseStatusErrClipboardReadErr means server was unable to read from clipboard for some internal reason.
 	ResponseStatusErrClipboardReadErr
-
-	// ResponseStatusErrInvalidCommand means client sent an invalid command.
 	ResponseStatusErrInvalidCommand
-
-	// ResponseStatusErrBadRequest means client sent a request that was somehow invalid.
 	ResponseStatusErrBadRequest
+	ResponseStatusErrOpenErr
+	ResponseStatusErrForbiddenURL
+)
+
+const (
+	DefaultMaxPayloadBytes = 16 * 1024 * 1024
+	MaxOpenURLLength       = 8192
 )
 
 var ResponseStatusMessages = map[ResponseStatus]string{
@@ -52,6 +55,75 @@ var ResponseStatusMessages = map[ResponseStatus]string{
 	ResponseStatusErrClipboardReadErr:  "Failed to read from clipboard",
 	ResponseStatusErrInvalidCommand:    "Invalid command",
 	ResponseStatusErrBadRequest:        "Bad request",
+	ResponseStatusErrOpenErr:           "Failed to open URL",
+	ResponseStatusErrForbiddenURL:      "Forbidden URL",
+}
+
+type Clipboard interface {
+	ReadAll() (string, error)
+	WriteAll(text string) error
+}
+
+type Opener interface {
+	Open(rawURL string) error
+}
+
+type SystemClipboard struct{}
+
+func (SystemClipboard) ReadAll() (string, error) {
+	return clipboard.ReadAll()
+}
+
+func (SystemClipboard) WriteAll(text string) error {
+	return clipboard.WriteAll(text)
+}
+
+type SystemOpener struct{}
+
+func (SystemOpener) Open(rawURL string) error {
+	validated, err := ValidateOpenURL(rawURL)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("/usr/bin/open", validated)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", validated)
+	default:
+		cmd = exec.Command("xdg-open", validated)
+	}
+	return cmd.Run()
+}
+
+func ValidateOpenURL(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("URL must not be empty")
+	}
+	if len(raw) > MaxOpenURLLength {
+		return "", fmt.Errorf("URL exceeds maximum length of %d bytes", MaxOpenURLLength)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", errors.New("URL must not contain control characters")
+		}
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("disallowed URL scheme %q: only http and https are allowed", parsed.Scheme)
+	}
+	if parsed.Hostname() == "" {
+		return "", errors.New("URL must include a hostname")
+	}
+	if parsed.User != nil {
+		return "", errors.New("URL must not contain embedded userinfo")
+	}
+	return raw, nil
 }
 
 type ClientRequest struct {
@@ -60,27 +132,30 @@ type ClientRequest struct {
 }
 
 func (c *ClientRequest) Bytes() []byte {
-	buf := make([]byte, 9)
+	buf := make([]byte, 9+len(c.Data))
 	buf[0] = byte(c.Command)
-	binary.BigEndian.PutUint64(buf[1:], uint64(len(c.Data)))
-	return append(buf, []byte(c.Data)...)
+	binary.BigEndian.PutUint64(buf[1:9], uint64(len(c.Data)))
+	copy(buf[9:], c.Data)
+	return buf
 }
 
 func (c *ClientRequest) Read(conn net.Conn) (ResponseStatus, error) {
-	buf := make([]byte, 9)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return ResponseStatusErrInternalErr, fmt.Errorf("failed to read from connection: %w", err)
-	}
+	return c.ReadWithLimit(conn, DefaultMaxPayloadBytes)
+}
 
-	if n != 9 {
-		return ResponseStatusErrBadRequest, fmt.Errorf("invalid message, expected 9 bytes but got %d", n)
+func (c *ClientRequest) ReadWithLimit(conn net.Conn, maxPayload uint64) (ResponseStatus, error) {
+	buf := make([]byte, 9)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return ResponseStatusErrBadRequest, fmt.Errorf("invalid header: %w", err)
+		}
+		return ResponseStatusErrInternalErr, fmt.Errorf("failed to read header: %w", err)
 	}
 
 	c.Command = Command(buf[0])
-	size := binary.BigEndian.Uint64(buf[1:])
+	size := binary.BigEndian.Uint64(buf[1:9])
 
-	if c.Command != CommandCopy && c.Command != CommandPaste {
+	if c.Command != CommandCopy && c.Command != CommandPaste && c.Command != CommandOpen {
 		return ResponseStatusErrInvalidCommand, fmt.Errorf("invalid command: %d", c.Command)
 	}
 
@@ -88,18 +163,21 @@ func (c *ClientRequest) Read(conn net.Conn) (ResponseStatus, error) {
 		return ResponseStatusErrBadRequest, fmt.Errorf("client sent %d bytes for paste command, expected 0", size)
 	}
 
+	if maxPayload > 0 && size > maxPayload {
+		return ResponseStatusErrBadRequest, fmt.Errorf("payload size %d exceeds limit %d", size, maxPayload)
+	}
+
 	if size > 0 {
 		data := make([]byte, size)
-		n, err := conn.Read(data)
-		if err != nil {
-			return ResponseStatusErrInternalErr, fmt.Errorf("failed to read from connection: %w", err)
+		if _, err := io.ReadFull(conn, data); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				return ResponseStatusErrSizeMismatch, fmt.Errorf("truncated payload: %w", err)
+			}
+			return ResponseStatusErrInternalErr, fmt.Errorf("failed to read payload: %w", err)
 		}
-
-		if uint64(n) != size {
-			return ResponseStatusErrSizeMismatch, fmt.Errorf("client sent %d bytes, expected %d", n, size)
-		}
-
 		c.Data = string(data)
+	} else {
+		c.Data = ""
 	}
 
 	return ResponseStatusOK, nil
@@ -111,141 +189,218 @@ type ServerResponse struct {
 }
 
 func (r *ServerResponse) Bytes() []byte {
-	buf := make([]byte, 9)
+	buf := make([]byte, 9+len(r.Data))
 	buf[0] = byte(r.Status)
-	binary.BigEndian.PutUint64(buf[1:], uint64(len(r.Data)))
-	return append(buf, r.Data...)
+	binary.BigEndian.PutUint64(buf[1:9], uint64(len(r.Data)))
+	copy(buf[9:], r.Data)
+	return buf
 }
 
 func (r *ServerResponse) Read(conn net.Conn) error {
-	buf := make([]byte, 9)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return fmt.Errorf("failed to read from socket: %w", err)
-	}
+	return r.ReadWithLimit(conn, DefaultMaxPayloadBytes)
+}
 
-	if n != 9 {
-		return fmt.Errorf("invalid message, expected 9 bytes but got %d", n)
+func (r *ServerResponse) ReadWithLimit(conn net.Conn, maxPayload uint64) error {
+	buf := make([]byte, 9)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return fmt.Errorf("failed to read response header: %w", err)
 	}
 
 	r.Status = ResponseStatus(buf[0])
-	size := binary.BigEndian.Uint64(buf[1:])
+	size := binary.BigEndian.Uint64(buf[1:9])
 
-	dataBuf := make([]byte, size)
-	n, err = conn.Read(dataBuf)
-	if err != nil {
-		return fmt.Errorf("failed to read from socket: %w", err)
+	if maxPayload > 0 && size > maxPayload {
+		return fmt.Errorf("response size %d exceeds limit %d", size, maxPayload)
 	}
 
-	if uint64(n) != size {
-		return fmt.Errorf("server sent %d bytes, expected %d", n, size)
+	if size == 0 {
+		r.Data = ""
+		return nil
+	}
+
+	dataBuf := make([]byte, size)
+	if _, err := io.ReadFull(conn, dataBuf); err != nil {
+		return fmt.Errorf("failed to read response payload: %w", err)
 	}
 
 	r.Data = string(dataBuf)
 	return nil
 }
 
-func Serve(socketFile string) error {
-	socket, err := net.Listen("unix", socketFile)
-	if err != nil {
-		return fmt.Errorf("unable to listen on unix socket '%s': %w", socketFile, err)
+type Config struct {
+	SocketFile      string
+	Clipboard       Clipboard
+	Opener          Opener
+	MaxPayloadBytes uint64
+}
+
+type Server struct {
+	socketFile      string
+	clipboard       Clipboard
+	opener          Opener
+	maxPayloadBytes uint64
+}
+
+func New(cfg Config) *Server {
+	cb := cfg.Clipboard
+	if cb == nil {
+		cb = SystemClipboard{}
 	}
-
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-	go func(c chan os.Signal) {
-		<-signalChan
-		_ = socket.Close()
-		_ = os.Remove(socketFile)
-		os.Exit(0)
-	}(signalChan)
-
-	slog.Info(fmt.Sprintf("Server listening on '%s'", socketFile))
-
-	for {
-		conn, err := socket.Accept()
-		if err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				slog.Error(fmt.Sprintf("Failed to accept connection: %s", err))
-			}
-			continue
-		}
-
-		if err := conn.SetDeadline(time.Now().Add(time.Second * 10)); err != nil {
-			slog.Error(fmt.Sprintf("Failed to set deadline on connection: %s", err))
-			continue
-		}
-
-		slog.Debug("Accepted connection")
-		go handleRequest(conn)
+	op := cfg.Opener
+	if op == nil {
+		op = SystemOpener{}
+	}
+	limit := cfg.MaxPayloadBytes
+	if limit == 0 {
+		limit = DefaultMaxPayloadBytes
+	}
+	return &Server{
+		socketFile:      cfg.SocketFile,
+		clipboard:       cb,
+		opener:          op,
+		maxPayloadBytes: limit,
 	}
 }
 
-func handleRequest(conn net.Conn) {
-	defer func(conn net.Conn) {
-		_ = conn.Close()
-	}(conn)
+func Serve(socketFile string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return New(Config{SocketFile: socketFile}).ListenAndServe(ctx)
+}
 
-	request := &ClientRequest{}
-	response := &ServerResponse{}
-
-	responseStatus, err := request.Read(conn)
+func prepareSocketPath(socketFile string) error {
+	if dir := filepath.Dir(socketFile); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("unable to create socket directory %q: %w", dir, err)
+		}
+	}
+	info, err := os.Lstat(socketFile)
 	if err != nil {
-		slog.Error(err.Error())
-		response.Status = responseStatus
-		response.Data = ""
-		_, err := conn.Write(response.Bytes())
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("unable to stat socket %q: %w", socketFile, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("path %q exists and is not a unix socket", socketFile)
+	}
+	conn, err := net.DialTimeout("unix", socketFile, 250*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("socket %q is already in use by an active server", socketFile)
+	}
+	if err := os.Remove(socketFile); err != nil {
+		return fmt.Errorf("unable to remove stale socket %q: %w", socketFile, err)
+	}
+	return nil
+}
+
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	if err := prepareSocketPath(s.socketFile); err != nil {
+		return err
+	}
+
+	listener, err := net.Listen("unix", s.socketFile)
+	if err != nil {
+		return fmt.Errorf("unable to listen on unix socket '%s': %w", s.socketFile, err)
+	}
+	if err := os.Chmod(s.socketFile, 0o600); err != nil {
+		_ = listener.Close()
+		_ = os.Remove(s.socketFile)
+		return fmt.Errorf("unable to set socket permissions on '%s': %w", s.socketFile, err)
+	}
+
+	defer func() {
+		_ = listener.Close()
+		_ = os.Remove(s.socketFile)
+	}()
+
+	go func() {
+		<-ctx.Done()
+		_ = listener.Close()
+	}()
+
+	slog.Info(fmt.Sprintf("Server listening on '%s'", s.socketFile))
+
+	for {
+		conn, err := listener.Accept()
 		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to write to connection: %s", err))
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			slog.Error(fmt.Sprintf("Failed to accept connection: %s", err))
+			continue
 		}
 
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			slog.Error(fmt.Sprintf("Failed to set deadline on connection: %s", err))
+			_ = conn.Close()
+			continue
+		}
+
+		go s.handleRequest(conn)
+	}
+}
+
+func writeResponse(conn net.Conn, status ResponseStatus, data string) {
+	resp := &ServerResponse{Status: status, Data: data}
+	if _, err := conn.Write(resp.Bytes()); err != nil {
+		slog.Error(fmt.Sprintf("Failed to write response: %s", err))
+	}
+}
+
+func (s *Server) handleRequest(conn net.Conn) {
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	request := &ClientRequest{}
+	responseStatus, err := request.ReadWithLimit(conn, s.maxPayloadBytes)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		slog.Error(err.Error())
+		writeResponse(conn, responseStatus, err.Error())
 		return
 	}
 
 	switch request.Command {
 	case CommandCopy:
-		if err := clipboard.WriteAll(request.Data); err != nil {
+		if err := s.clipboard.WriteAll(request.Data); err != nil {
 			errMsg := fmt.Sprintf("Failed to write to clipboard: %s", err)
 			slog.Error(errMsg)
-			response.Status = ResponseStatusErrClipboardWriteErr
-			response.Data = errMsg
-			_, err := conn.Write(response.Bytes())
-			if err != nil {
-				slog.Error(fmt.Sprintf("Failed to write to connection: %s", err))
-			}
-
+			writeResponse(conn, ResponseStatusErrClipboardWriteErr, errMsg)
 			return
 		}
-
-		response.Status = ResponseStatusOK
-		response.Data = ""
-		_, err = conn.Write(response.Bytes())
-		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to write to connection: %s", err))
-		}
-
+		writeResponse(conn, ResponseStatusOK, "")
 		slog.Info(fmt.Sprintf("Copied %d bytes to clipboard", len(request.Data)))
-	case CommandPaste:
-		text, err := clipboard.ReadAll()
-		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to read from clipboard: %s", err))
-			response.Status = ResponseStatusErrClipboardReadErr
-			response.Data = ""
-			_, err := conn.Write(response.Bytes())
-			if err != nil {
-				slog.Error(fmt.Sprintf("Failed to write to connection: %s", err))
-			}
 
+	case CommandPaste:
+		text, err := s.clipboard.ReadAll()
+		if err != nil {
+			errMsg := fmt.Sprintf("Failed to read from clipboard: %s", err)
+			slog.Error(errMsg)
+			writeResponse(conn, ResponseStatusErrClipboardReadErr, errMsg)
 			return
 		}
-
-		response.Status = ResponseStatusOK
-		response.Data = text
-		_, err = conn.Write(response.Bytes())
-		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to write to connection: %s", err))
-		}
-
+		writeResponse(conn, ResponseStatusOK, text)
 		slog.Info(fmt.Sprintf("Pasted %d bytes from clipboard", len(text)))
+
+	case CommandOpen:
+		validated, err := ValidateOpenURL(request.Data)
+		if err != nil {
+			slog.Warn(fmt.Sprintf("Rejected open request: %s", err))
+			writeResponse(conn, ResponseStatusErrForbiddenURL, err.Error())
+			return
+		}
+		if err := s.opener.Open(validated); err != nil {
+			errMsg := fmt.Sprintf("Failed to open URL: %s", err)
+			slog.Error(errMsg)
+			writeResponse(conn, ResponseStatusErrOpenErr, errMsg)
+			return
+		}
+		writeResponse(conn, ResponseStatusOK, "")
+		slog.Info(fmt.Sprintf("Opened URL: %s", validated))
 	}
 }

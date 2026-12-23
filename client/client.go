@@ -2,10 +2,11 @@ package client
 
 import (
 	"fmt"
-	"github.com/drewsilcock/limeade/server"
 	"log/slog"
 	"net"
 	"time"
+
+	"github.com/bry-guy/orangeade/server"
 )
 
 type Client struct {
@@ -18,90 +19,60 @@ func New(socketFile string) *Client {
 	}
 }
 
+func (c *Client) send(cmd server.Command, data string) (*server.ServerResponse, error) {
+	conn, err := net.DialTimeout("unix", c.socketFile, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("unable to connect to socket %q: %w", c.socketFile, err)
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return nil, fmt.Errorf("failed to set deadline on connection: %w", err)
+	}
+
+	req := server.ClientRequest{Command: cmd, Data: data}
+	if _, err := conn.Write(req.Bytes()); err != nil {
+		return nil, fmt.Errorf("failed to write request: %w", err)
+	}
+
+	resp := &server.ServerResponse{}
+	if err := resp.Read(conn); err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	if resp.Status != server.ResponseStatusOK {
+		label := server.ResponseStatusMessages[resp.Status]
+		if label == "" {
+			label = fmt.Sprintf("status %d", resp.Status)
+		}
+		if resp.Data != "" {
+			return nil, fmt.Errorf("%s: %s", label, resp.Data)
+		}
+		return nil, fmt.Errorf("%s", label)
+	}
+
+	return resp, nil
+}
+
 func (c *Client) Paste() (string, error) {
 	slog.Debug("Requesting paste from server")
-
-	conn, err := net.Dial("unix", c.socketFile)
+	resp, err := c.send(server.CommandPaste, "")
 	if err != nil {
-		err = fmt.Errorf("unable to connect to socket: %w", err)
-		slog.Error(err.Error())
 		return "", err
 	}
-
-	defer func(conn net.Conn) {
-		_ = conn.Close()
-	}(conn)
-
-	if err := conn.SetDeadline(time.Now().Add(time.Second * 10)); err != nil {
-		err = fmt.Errorf("failed to set deadline on connection: %w", err)
-		slog.Error(err.Error())
-		return "", err
-	}
-
-	request := server.ClientRequest{}
-	request.Command = server.CommandPaste
-	request.Data = ""
-
-	if _, err := conn.Write(request.Bytes()); err != nil {
-		err = fmt.Errorf("failed to write to connection: %w", err)
-		slog.Error(err.Error())
-		return "", err
-	}
-
-	response := &server.ServerResponse{}
-	if err := response.Read(conn); err != nil {
-		return "", err
-	}
-
-	return response.Data, nil
+	return resp.Data, nil
 }
 
 func (c *Client) Copy(text string) error {
-	slog.Debug(fmt.Sprintf("Sending copy to clipboard: %s", text))
+	slog.Debug(fmt.Sprintf("Sending %d bytes to clipboard", len(text)))
+	_, err := c.send(server.CommandCopy, text)
+	return err
+}
 
-	conn, err := net.Dial("unix", c.socketFile)
-	if err != nil {
-		err = fmt.Errorf("unable to connect to socket: %w", err)
-		slog.Error(err.Error())
-		return err
-	}
-
-	defer func(conn net.Conn) {
-		_ = conn.Close()
-	}(conn)
-
-	if err := conn.SetDeadline(time.Now().Add(time.Second * 10)); err != nil {
-		err = fmt.Errorf("failed to set deadline on connection: %w", err)
-		slog.Error(err.Error())
-		return err
-	}
-
-	request := server.ClientRequest{}
-	request.Command = server.CommandCopy
-	request.Data = text
-
-	if _, err := conn.Write(request.Bytes()); err != nil {
-		err = fmt.Errorf("failed to write to connection: %w", err)
-		slog.Error(err.Error())
-		return err
-	}
-
-	response := &server.ServerResponse{}
-	if err := response.Read(conn); err != nil {
-		err = fmt.Errorf("failed to read response: %w", err)
-		slog.Error(err.Error())
-		return err
-	}
-
-	if response.Status != server.ResponseStatusOK {
-		err := fmt.Errorf(
-			"server returned error status %s: %s",
-			server.ResponseStatusMessages[response.Status],
-			response.Data,
-		)
-		slog.Error(err.Error())
-		return err
-	}
-
-	return nil
+func (c *Client) Open(rawURL string) error {
+	slog.Debug(fmt.Sprintf("Requesting server to open URL: %s", rawURL))
+	_, err := c.send(server.CommandOpen, rawURL)
+	return err
 }
